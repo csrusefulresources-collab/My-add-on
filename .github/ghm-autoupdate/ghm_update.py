@@ -1,4 +1,4 @@
-# GitHub Manager Auto Update for Python projects (kit version 3). Standard library only.
+# GitHub Manager Auto Update for Python projects (kit version 7). Standard library only.
 #
 # Added to your project automatically when the release is built:  ghm_update.py (this file),
 # ghm_version.py (the version of this build) and one line at the top of your main script that calls auto().
@@ -9,6 +9,7 @@
 #   - ghm_update.on_update = function(info)  lets a GUI program show its own dialog
 # From your own code:  import ghm_update; ghm_update.check(); ghm_update.update()
 
+import hashlib
 import json
 import os
 import re
@@ -49,15 +50,33 @@ def _get(url, timeout=20):
     return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "GhmAutoUpdate"}), timeout=timeout)
 
 
-def fetch():
-    """Latest release info (dict) or None when the repository has no release yet. Raises on network errors."""
+beta = os.environ.get("GHM_CHANNEL", "").lower() == "beta"  # set ghm_update.beta = True for beta versions
+
+
+def _fetch_from(base):
     try:
-        with _get("https://github.com/%s/releases/latest/download/update.json" % REPO) as r:
-            return json.loads(r.read().decode("utf-8"))
+        with _get(base + "update.json") as r:
+            info = json.loads(r.read().decode("utf-8"))
+        info["_base"] = base
+        return info
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return None
         raise
+
+
+def fetch():
+    """Latest release info (dict) or None when the repository has no release yet. Raises on network errors."""
+    stable = _fetch_from("https://github.com/%s/releases/latest/download/" % REPO)
+    if not beta:
+        return stable
+    try:
+        b = _fetch_from("https://github.com/%s/releases/download/beta/" % REPO)
+    except Exception:
+        b = None
+    if b and (not stable or _vtuple(b.get("version") or b.get("versionName")) > _vtuple(stable.get("version") or stable.get("versionName"))):
+        return b
+    return stable
 
 
 def newer(info):
@@ -119,19 +138,24 @@ def update(info=None, restart=False):
     if not info:
         return None
     asset = info.get("asset") or info.get("apk")
-    url = "https://github.com/%s/releases/latest/download/%s" % (REPO, urllib.parse.quote(asset))
+    base = info.get("_base") or "https://github.com/%s/releases/latest/download/" % REPO
+    url = base + urllib.parse.quote(asset)
     path = os.path.join(tempfile.gettempdir(), asset)
     last = None
     for attempt in range(3):
         try:
+            digest = hashlib.sha256()
             with _get(url, 60) as r, open(path, "wb") as out:
                 while True:
                     chunk = r.read(65536)
                     if not chunk:
                         break
                     out.write(chunk)
+                    digest.update(chunk)
             if info.get("size") and os.path.getsize(path) != int(info["size"]):
                 raise IOError("incomplete download")
+            if info.get("sha256") and digest.hexdigest() != str(info["sha256"]).lower():
+                raise IOError("the downloaded file is damaged (checksum does not match)")
             last = None
             break
         except Exception as e:

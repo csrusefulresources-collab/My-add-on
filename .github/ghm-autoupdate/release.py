@@ -1,14 +1,17 @@
-# GitHub Manager: build and publish an update release (kit version 3).
+# GitHub Manager: build and publish an update release (kit version 7).
 # Runs inside GitHub Actions for NVDA add-ons, Python, Lua and Java/Kotlin (JVM) projects.
 # It adds the update checker to the build only (your repository files are not committed), sets the version,
 # builds the file users download, and publishes a GitHub Release that the update checker reads.
 import ast
 import glob
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 import zipfile
 
 kind = os.environ.get("GHM_KIND", "")
@@ -18,10 +21,12 @@ repo = os.environ.get("GITHUB_REPOSITORY", "")
 run_no = int(os.environ.get("GITHUB_RUN_NUMBER", "1") or 1)
 branch = os.environ.get("GHM_BRANCH", "")
 dry = bool(os.environ.get("GHM_DRY"))
+publish_it = (os.environ.get("GHM_PUBLISH", "true").strip().lower() != "false")
+channel = (os.environ.get("GHM_CHANNEL") or "stable").strip().lower()
 kit = os.path.dirname(os.path.abspath(__file__))
 root = os.getcwd()
 dist = os.path.join(root, "ghm_dist")
-SKIP = {".git", ".github", "ghm_dist", "__pycache__", ".idea", "node_modules", ".venv", "venv", ".gradle", "ghm_update_backup"}
+SKIP = {".git", ".github", "ghm_dist", "ghm_work", "ghm_builds", "ghm_pyi", "__pycache__", ".idea", "node_modules", ".venv", "venv", ".gradle", "ghm_update_backup"}
 repo_name = (repo.split("/")[-1] if repo else "app") or "app"
 
 
@@ -80,6 +85,8 @@ def zip_dir(src, out):
             for f in sorted(fn):
                 if f.endswith((".pyc", ".nvda-addon")) or os.path.abspath(os.path.join(dp, f)) == os.path.abspath(out):
                     continue
+                if os.path.abspath(dp) == os.path.abspath(src) and f == "update.json":
+                    continue
                 full = os.path.join(dp, f)
                 z.write(full, os.path.relpath(full, src).replace(os.sep, "/"))
 
@@ -106,7 +113,17 @@ def build_nvda():
         return built[-1] if built else os.path.join(dist, repo_name + "-" + version + ".nvda-addon")
     mf = shallowest([p for p in files() if os.path.basename(p).lower() == "manifest.ini"])
     if not mf:
-        fail("No manifest.ini or buildVars.py found: this does not look like an NVDA add-on.")
+        bundles = sorted(files(".nvda-addon"), key=os.path.getmtime)
+        if not bundles:
+            fail("No manifest.ini, buildVars.py or .nvda-addon file found: this does not look like an NVDA add-on.")
+        work = os.path.join(root, "ghm_work", "addon")
+        os.makedirs(work, exist_ok=True)
+        with zipfile.ZipFile(bundles[-1]) as z:
+            z.extractall(work)
+        print("Auto Update: using the add-on file", os.path.relpath(bundles[-1], root))
+        mf = os.path.join(work, "manifest.ini")
+        if not os.path.isfile(mf):
+            fail("The .nvda-addon file has no manifest.ini.")
     addon_root = os.path.dirname(mf)
     m = read(mf)
     if re.search(r"(?mi)^version\s*=", m):
@@ -173,26 +190,61 @@ def build_python():
 
 
 # ------------------------------------------------------------------ Lua
+def lua_entry():
+    lua = [p for p in files(".lua") if os.path.basename(p) not in ("ghm_update.lua", "ghm_version.lua")]
+    by_name = {}
+    for p in lua:
+        by_name.setdefault(os.path.basename(p), []).append(p)
+    for n in ("main.lua", "init.lua", "app.lua", "run.lua", repo_name + ".lua"):
+        if n in by_name:
+            return shallowest(by_name[n])
+
+    def is_module(p):
+        lines = [l.strip() for l in read(p).split("\n") if l.strip() and not l.strip().startswith("--")]
+        return bool(lines) and lines[-1].startswith("return")
+
+    programs = [p for p in lua if not is_module(p)] or lua
+    programs.sort(key=lambda p: (depth(p), -os.path.getsize(p), p))
+    return programs[0] if programs else None
+
+
+LUA_HOOK = ('pcall(function() local d = (debug.getinfo(1, "S").source:match("^@(.*)[/\\\\]") or "."); '
+            'package.path = d .. "/?.lua;" .. package.path; require("ghm_update").auto() end) -- GitHub Manager Auto Update')
+
+
+def make_bundle(out):
+    """One file with every project file: @@GHM <length> <path> newline, the bytes, newline. The Lua updater needs no unzip."""
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "wb") as o:
+        for p in files():
+            rel = os.path.relpath(p, root).replace(os.sep, "/")
+            if rel == "update.json" or rel.endswith(".nvda-addon"):
+                continue
+            data = open(p, "rb").read()
+            o.write(("@@GHM %d %s\n" % (len(data), rel)).encode("utf-8"))
+            o.write(data)
+            o.write(b"\n")
+
+
 def build_lua():
-    mains = [p for p in files(".lua") if os.path.basename(p) == "main.lua"]
-    entry = shallowest(mains)
-    d = os.path.dirname(entry) if entry else root
+    entry = lua_entry()
+    if not entry:
+        fail("No .lua file found.")
+    d = os.path.dirname(entry)
     write(os.path.join(d, "ghm_update.lua"), kit_text("ghm_update.lua"))
     v = version.replace("\\", "\\\\").replace('"', '\\"')
     write(os.path.join(d, "ghm_version.lua"), 'return { version = "%s", root_up = %d }\n' % (v, levels_up(d)))
-    if entry:
-        src = read(entry)
-        if "ghm_update" not in src:
-            lines = src.split("\n")
-            at = 1 if lines and lines[0].startswith("#") else 0
-            lines.insert(at, 'pcall(function() require("ghm_update").auto() end) -- GitHub Manager Auto Update')
-            write(entry, "\n".join(lines))
-        print("Auto Update: entry =", os.path.relpath(entry, root))
-    else:
-        print("Auto Update: no main.lua found. Call require('ghm_update').auto() at the start of your program.")
-    out = os.path.join(dist, repo_name + "-" + version + ".zip")
-    zip_dir(root, out)
-    return out
+    src = read(entry)
+    if "ghm_update" not in src:
+        lines = src.split("\n")
+        at = 1 if lines and lines[0].startswith("#") else 0
+        lines.insert(at, LUA_HOOK)
+        write(entry, "\n".join(lines))
+    print("Auto Update: entry =", os.path.relpath(entry, root))
+    bundle = os.path.join(dist, repo_name + "-" + version + ".ghmbundle")
+    make_bundle(bundle)
+    zip_dir(root, os.path.join(dist, repo_name + "-" + version + ".zip"))
+    return bundle, [os.path.join(dist, repo_name + "-" + version + ".zip")]
 
 
 # ------------------------------------------------------------------ Java / Kotlin (JVM)
@@ -253,9 +305,33 @@ def build_jvm():
     os.makedirs(dist, exist_ok=True)
     out = os.path.join(dist, os.path.basename(best))
     if not dry:
-        import shutil
         shutil.copy(best, out)
     return out if not dry else best
+
+
+# ------------------------------------------------------------------ Python -> Windows .exe
+def build_pyexe():
+    entry = find_py_entry()
+    if not entry:
+        fail("No main Python file found (main.py, app.py or a file with if __name__ == '__main__').")
+    run([sys.executable, "-m", "pip", "install", "pyinstaller"])
+    req = os.path.join(root, "requirements.txt")
+    if os.path.isfile(req):
+        run([sys.executable, "-m", "pip", "install", "-r", req])
+    out_dir = os.path.join(root, "ghm_pyi")
+    work = os.path.join(root, "ghm_work")
+    run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--onefile", "--name", repo_name,
+         "--distpath", out_dir, "--workpath", work, "--specpath", work, entry])
+    built = sorted(glob.glob(os.path.join(out_dir, "*")), key=os.path.getmtime)
+    if not built and not dry:
+        fail("PyInstaller did not create a file.")
+    src = built[-1] if built else os.path.join(out_dir, repo_name + ".exe")
+    ext = os.path.splitext(src)[1] or ".exe"
+    out = os.path.join(dist, repo_name + "-" + version + ext)
+    if not dry:
+        os.makedirs(dist, exist_ok=True)
+        shutil.copy(src, out)
+    return out
 
 
 # ------------------------------------------------------------------ publish
@@ -263,33 +339,80 @@ def esc(s):
     return s.replace("\\", "\\\\").replace("\r", "").replace("\n", "\\n")
 
 
-def publish(asset):
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def publish(asset, extras=()):
     name = os.path.basename(asset)
     size = os.path.getsize(asset) if os.path.exists(asset) else 0
+    sha = sha256_file(asset) if os.path.exists(asset) else ""
     info = {"versionName": version, "version": version, "versionCode": run_no, "whatsNew": notes,
-            "asset": name, "apk": name, "size": size}
+            "asset": name, "apk": name, "size": size, "sha256": sha, "channel": channel}
     os.makedirs(dist, exist_ok=True)
     jp, tp, np_ = os.path.join(dist, "update.json"), os.path.join(dist, "update.txt"), os.path.join(dist, "notes.txt")
     write(jp, json.dumps(info, indent=2, ensure_ascii=False) + "\n")
-    write(tp, "versionName=%s\nversionCode=%d\nasset=%s\nsize=%d\nwhatsNew=%s\n" % (version, run_no, name, size, esc(notes)))
+    write(tp, "versionName=%s\nversionCode=%d\nasset=%s\nsize=%d\nsha256=%s\nwhatsNew=%s\n" % (version, run_no, name, size, sha, esc(notes)))
     write(np_, (notes.strip() or "Update " + version) + "\n\n---\nversionCode: %d\n" % run_no)
-    tag = "v" + re.sub(r"[^0-9A-Za-z._-]", "-", version)
-    title = repo_name + " " + version
-    print("Release", tag, "asset", name, size, "bytes")
-    cmd = ["gh", "release", "create", tag, asset, jp, tp, "--title", title, "--notes-file", np_]
+    beta = channel == "beta"
+    tag = "beta" if beta else "v" + re.sub(r"[^0-9A-Za-z._-]", "-", version)
+    title = repo_name + " " + version + (" (beta)" if beta else "")
+    print("Release", tag, "asset", name, size, "bytes", "sha256", sha[:12])
+    cmd = ["gh", "release", "create", tag, asset] + list(extras) + [jp, tp, "--title", title, "--notes-file", np_]
+    if beta:
+        cmd.append("--prerelease")
     if branch:
         cmd += ["--target", branch]
     print("$", " ".join(cmd))
     if dry:
         return
+    if beta:
+        # the beta release always has the same tag: replace the old one
+        subprocess.run(["gh", "release", "delete", "beta", "--yes", "--cleanup-tag"])
     if subprocess.run(cmd).returncode != 0:
-        run(["gh", "release", "upload", tag, asset, jp, tp, "--clobber"])
+        run(["gh", "release", "upload", tag, asset] + list(extras) + [jp, tp, "--clobber"])
         run(["gh", "release", "edit", tag, "--title", title, "--notes-file", np_])
 
 
-builders = {"nvda": build_nvda, "python": build_python, "lua": build_lua, "jvm": build_jvm}
+def save_build(asset):
+    """Build only (no release): keep the file in ghm_builds/ of the repository so the phone can download it."""
+    out_dir = os.path.join(root, "ghm_builds")
+    if os.path.exists(asset) and os.path.getsize(asset) > 95 * 1024 * 1024:
+        fail("The file is larger than 95 MB and cannot be saved in the repository. Use Publish Update Release (Release assets take up to 2 GB).")
+    shutil.rmtree(out_dir, ignore_errors=True)
+    os.makedirs(out_dir)
+    shutil.copy(asset, out_dir)
+    name = os.path.basename(asset)
+    print("Build saved:", name)
+    if dry:
+        return
+    run(["git", "config", "user.name", "github-actions[bot]"])
+    run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"])
+    run(["git", "add", "-f", "ghm_builds"])
+    run(["git", "commit", "-m", "Build " + name + " [skip ci]"])
+    for _ in range(3):
+        subprocess.run(["git", "pull", "--rebase", "--autostash"])
+        if subprocess.run(["git", "push"]).returncode == 0:
+            return
+        time.sleep(3)
+    fail("Could not push the build to the repository.")
+
+
+builders = {"nvda": build_nvda, "python": build_python, "lua": build_lua, "jvm": build_jvm, "pyexe": build_pyexe}
 if kind not in builders:
     fail("Unknown project kind: " + kind)
 print("Auto Update release:", kind, version)
-publish(builders[kind]())
+built = builders[kind]()
+main_asset = built[0] if isinstance(built, tuple) else built
+if publish_it:
+    publish(main_asset, built[1] if isinstance(built, tuple) else ())
+else:
+    save_build(main_asset)
 print("Done.")

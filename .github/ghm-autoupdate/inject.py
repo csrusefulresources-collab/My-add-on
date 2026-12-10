@@ -1,4 +1,4 @@
-# GitHub Manager Auto Update (kit version 3): runs inside the GitHub Actions build, before the APK is compiled.
+# GitHub Manager Auto Update (kit version 7): runs inside the GitHub Actions build, before the APK is compiled.
 # It adds the update checker to the app module for this build only. Your repository files are not changed.
 import glob
 import os
@@ -43,7 +43,7 @@ mf = os.path.join(main, "AndroidManifest.xml")
 t = open(mf, encoding="utf-8").read()
 if "com.ghm.autoupdate" not in t:
     perms = ""
-    for p in ("android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE", "android.permission.REQUEST_INSTALL_PACKAGES"):
+    for p in ("android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE", "android.permission.REQUEST_INSTALL_PACKAGES", "android.permission.POST_NOTIFICATIONS"):
         if p not in t:
             perms += '\n    <uses-permission android:name="' + p + '" />'
     t = re.sub(r"(<manifest[^>]*>)", lambda m: m.group(1) + perms, t, count=1)
@@ -52,6 +52,7 @@ if "com.ghm.autoupdate" not in t:
         prefs_filter = '\n            <intent-filter>\n                <action android:name="android.intent.action.APPLICATION_PREFERENCES" />\n                <category android:name="android.intent.category.DEFAULT" />\n            </intent-filter>\n        '
     block = (
         '\n        <provider android:name="com.ghm.autoupdate.GhmProvider" android:authorities="${applicationId}.ghm.autoupdate" android:exported="false" android:grantUriPermissions="true" />'
+        '\n        <service android:name="com.ghm.autoupdate.GhmJobService" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />'
         '\n        <activity android:name="com.ghm.autoupdate.GhmSettingsActivity" android:label="Check for updates" android:exported="true" android:theme="@android:style/Theme.DeviceDefault.Light">'
         + prefs_filter + '</activity>\n    '
     )
@@ -64,7 +65,7 @@ if "com.ghm.autoupdate" not in t:
 # 2. the update checker itself (every .java file of the kit)
 d = os.path.join(main, "java", "com", "ghm", "autoupdate")
 os.makedirs(d, exist_ok=True)
-for f in [os.path.join(kit, n) for n in ("GhmProvider.java", "GhmSettingsActivity.java")]:
+for f in [os.path.join(kit, n) for n in ("GhmProvider.java", "GhmSettingsActivity.java", "GhmJobService.java")]:
     src = open(f, encoding="utf-8").read().replace("__GHM_REPO__", repo)
     open(os.path.join(d, os.path.basename(f)), "w", encoding="utf-8").write(src)
 
