@@ -10,6 +10,14 @@ on:
         description: What is new in this update
         required: false
         default: ''
+      publish:
+        description: Publish a GitHub Release (false = only build the file)
+        required: false
+        default: 'true'
+      channel:
+        description: stable or beta
+        required: false
+        default: 'stable'
 permissions:
   contents: write
 jobs:
@@ -28,4 +36,6 @@ jobs:
           GHM_BRANCH: 'main'
           GHM_VERSION: ${{ github.event.inputs.version }}
           GHM_NOTES: ${{ github.event.inputs.notes }}
+          GHM_PUBLISH: ${{ github.event.inputs.publish }}
+          GHM_CHANNEL: ${{ github.event.inputs.channel }}
         run: python3 .github/ghm-autoupdate/release.py
