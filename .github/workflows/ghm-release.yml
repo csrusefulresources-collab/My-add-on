@@ -22,7 +22,7 @@ permissions:
   contents: write
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -32,10 +32,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          GHM_KIND: nvda
+          GHM_KIND: pyexe
           GHM_BRANCH: 'main'
           GHM_VERSION: ${{ github.event.inputs.version }}
           GHM_NOTES: ${{ github.event.inputs.notes }}
           GHM_PUBLISH: ${{ github.event.inputs.publish }}
           GHM_CHANNEL: ${{ github.event.inputs.channel }}
-        run: python3 .github/ghm-autoupdate/release.py
+        run: python .github/ghm-autoupdate/release.py
